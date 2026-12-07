@@ -3,10 +3,17 @@ import base64
 import os
 import re
 import shutil
+import sqlite3
+import stat
+import tempfile
 import time
 import zipfile
+from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
+from threading import Lock
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
@@ -17,6 +24,7 @@ from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 PLUGIN_NAME = "astrbot_plugin_download_middleman"
 
 EXPIRE_DAYS = 3  # 下载目录中文件的保留天数
+CACHE_DB_NAME = "DownloadCache.sqlite3"
 
 # GitHub 仓库 URL
 GITHUB_REPO_RE = re.compile(
@@ -27,11 +35,13 @@ GITHUB_REPO_RE = re.compile(
 _FILENAME_BAD = re.compile(r"[^\w.\-]")
 
 
-@register(PLUGIN_NAME, "ATMLuck", "下载中间商：下载文件或克隆 GitHub 仓库并压缩发送", "1.1.0")
+@register(PLUGIN_NAME, "ATMLuck", "下载中间商：下载文件或克隆 GitHub 仓库并压缩发送", "1.1.1")
 class DownloadMiddleman(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
         self.config = config or {}
+        self._request_locks = WeakValueDictionary()
+        self._cache_lock = Lock()
 
     # ---------- 路径 ----------
 
@@ -73,21 +83,28 @@ class DownloadMiddleman(Star):
         await event.send(event.plain_result("开始处理，请稍候..."))
 
         try:
-            # 清理下载目录中超过 3 天的旧文件
-            await asyncio.to_thread(self._cleanup_old_files)
-
-            if GITHUB_REPO_RE.match(url):
-                logger.info(f"识别为 GitHub 仓库，开始克隆: {url}")
-                await event.send(event.plain_result("识别为 GitHub 仓库，开始克隆并压缩为 zip..."))
-                file_path = await self._clone_and_zip(url)
-            else:
-                if not await self._is_downloadable(url):
+            download_dir = self._get_download_dir().resolve()
+            request_lock = self._request_locks.setdefault((download_dir, url), asyncio.Lock())
+            async with request_lock:
+                file_path = await asyncio.to_thread(self._find_cached_file, download_dir, url)
+                cached = file_path is not None
+                if cached:
+                    logger.info(f"命中下载缓存并续期: {file_path.name}")
+                elif GITHUB_REPO_RE.match(url):
+                    logger.info(f"识别为 GitHub 仓库，开始克隆: {url}")
+                    await event.send(event.plain_result("识别为 GitHub 仓库，开始克隆并压缩为 zip..."))
+                    file_path = await self._clone_and_zip(url, download_dir)
+                elif await self._is_downloadable(url):
+                    logger.info(f"开始下载文件: {url}")
+                    await event.send(event.plain_result("开始下载文件，请稍候..."))
+                    file_path = await self._download_file(url, download_dir)
+                else:
                     logger.warning(f"网址不可下载: {url}")
                     yield event.plain_result("网址无效")
                     return
-                logger.info(f"开始下载文件: {url}")
-                await event.send(event.plain_result("开始下载文件，请稍候..."))
-                file_path = await self._download_file(url)
+
+                if file_path is not None and not cached:
+                    await asyncio.to_thread(self._remember_download, file_path, url)
 
             if not file_path or not file_path.exists():
                 logger.warning(f"下载失败: {url}")
@@ -97,25 +114,27 @@ class DownloadMiddleman(Star):
 
             size = file_path.stat().st_size
             filename = file_path.name
+            status = "命中缓存" if cached else "下载完成"
+            note = "缓存命中，" if cached else ""
 
             if size < self._max_send_size():
                 # 小于阈值直接通过 Onebot 发送文件
-                logger.info(f"下载完成 {filename} ({size} B)，通过 Onebot 发送")
-                await event.send(event.plain_result("下载完成，正在发送文件..."))
+                logger.info(f"{status} {filename} ({size} B)，通过 Onebot 发送")
+                await event.send(event.plain_result(f"{status}，正在发送文件..."))
                 yield await self._file_result(event, file_path)
-                self._log(url, filename, size, True, "通过 Onebot 发送")
+                self._log(url, filename, size, True, f"{note}通过 Onebot 发送")
             else:
                 # 大于等于阈值发送国内下载地址
                 prefix = (self.config.get("download_url_prefix") or "").strip()
                 if prefix:
-                    logger.info(f"下载完成 {filename} ({size} B)，发送国内下载地址")
+                    logger.info(f"{status} {filename} ({size} B)，发送国内下载地址")
                     yield event.plain_result(f"国内下载地址：{prefix.rstrip('/')}/{filename}")
-                    self._log(url, filename, size, True, "大文件，发送下载链接")
+                    self._log(url, filename, size, True, f"{note}大文件，发送下载链接")
                 else:
-                    logger.info(f"下载完成 {filename} ({size} B)，未配置下载前缀，回退 Onebot 发送")
+                    logger.info(f"{status} {filename} ({size} B)，未配置下载前缀，回退 Onebot 发送")
                     yield event.plain_result("无下载地址，请联系管理员配置！文件将通过Onebot发送！")
                     yield await self._file_result(event, file_path)
-                    self._log(url, filename, size, True, "大文件，回退 Onebot 发送")
+                    self._log(url, filename, size, True, f"{note}大文件，回退 Onebot 发送")
         except Exception as e:
             logger.error(f"下载异常: {url} - {e}")
             self._log(url, "", 0, False, str(e))
@@ -147,50 +166,51 @@ class DownloadMiddleman(Star):
         out, _ = await proc.communicate()
         return out.decode(errors="replace").strip() if proc.returncode == 0 else None
 
-    async def _download_file(self, url: str) -> Path | None:
+    async def _download_file(self, url: str, download_dir: Path) -> Path | None:
         """用 curl 将文件下载到下载目录，成功返回文件路径。"""
-        download_dir = self._get_download_dir()
-        dest = download_dir / self._safe_name(self._filename_from_url(url))
-        if dest.exists():
-            dest = dest.with_name(f"{dest.stem}_{int(time.time())}{dest.suffix}")
-        proc = await asyncio.create_subprocess_exec(
-            "curl", "-L", "-f", "--connect-timeout", "15", "--max-time", "600",
-            "-o", str(dest), url,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0:
-            logger.error(f"curl 下载失败: {stderr.decode(errors='replace')}")
-            return None
-        if not dest.exists() or dest.stat().st_size == 0:
-            return None
-        return dest
+        filename = self._safe_name(self._filename_from_url(url))
+        with tempfile.TemporaryDirectory(prefix=".tmp_download_", dir=download_dir) as tmp_dir:
+            staged_file = Path(tmp_dir) / "file"
+            proc = await asyncio.create_subprocess_exec(
+                "curl", "-L", "-f", "--connect-timeout", "15", "--max-time", "600",
+                "-o", str(staged_file), url,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode != 0:
+                logger.error(f"curl 下载失败: {stderr.decode(errors='replace')}")
+                return None
+            if not staged_file.exists() or staged_file.stat().st_size == 0:
+                return None
+            return self._publish_download(staged_file, download_dir / filename)
 
-    async def _clone_and_zip(self, url: str) -> Path | None:
+    async def _clone_and_zip(self, url: str, download_dir: Path) -> Path | None:
         """克隆 GitHub 仓库，压缩为 .zip，随后删除原文件夹。"""
         m = GITHUB_REPO_RE.match(url)
         repo_name = self._safe_name(m.group(2))
-        download_dir = self._get_download_dir()
-        tmp_dir = download_dir / f".tmp_clone_{int(time.time())}"
+        with tempfile.TemporaryDirectory(prefix=".tmp_clone_", dir=download_dir) as tmp_dir:
+            repo_dir = Path(tmp_dir) / "repo"
+            proc = await asyncio.create_subprocess_exec(
+                "git", "clone", "--depth", "1", url, str(repo_dir),
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode != 0 or not repo_dir.is_dir():
+                logger.error(f"git clone 失败: {stderr.decode(errors='replace')}")
+                return None
 
-        proc = await asyncio.create_subprocess_exec(
-            "git", "clone", "--depth", "1", url, str(tmp_dir),
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0 or not tmp_dir.exists():
-            logger.error(f"git clone 失败: {stderr.decode(errors='replace')}")
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return None
+            staged_zip = Path(tmp_dir) / "archive.zip"
+            await asyncio.to_thread(self._zip_dir, repo_dir, staged_zip, repo_name)
+            return self._publish_download(staged_zip, download_dir / f"{repo_name}.zip")
 
-        try:
-            zip_path = download_dir / f"{repo_name}.zip"
-            if zip_path.exists():
-                zip_path = zip_path.with_name(f"{repo_name}_{int(time.time())}.zip")
-            await asyncio.to_thread(self._zip_dir, tmp_dir, zip_path, repo_name)
-            return zip_path
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+    @staticmethod
+    def _publish_download(staged_file: Path, destination: Path) -> Path:
+        """完整产物才进入下载目录。同名文件使用独立路径，避免覆盖缓存。"""
+        if destination.exists():
+            destination = destination.with_name(
+                f"{destination.stem}_{uuid4().hex}{destination.suffix}"
+            )
+        return staged_file.replace(destination)
 
     def _zip_dir(self, src_dir: Path, zip_path: Path, top_folder: str):
         """压缩目录（排除 .git），zip 内以 top_folder/ 为根目录。"""
@@ -202,23 +222,80 @@ class DownloadMiddleman(Star):
                     arc = os.path.join(top_folder, os.path.relpath(full, src_dir))
                     zf.write(full, arc)
 
-    # ---------- 清理与日志 ----------
+    # ---------- 缓存、清理与日志 ----------
 
-    def _cleanup_old_files(self):
-        """删除下载目录中停留超过三天的文件/文件夹。"""
-        download_dir = self._get_download_dir()
-        if not download_dir.exists():
-            return
-        cutoff = time.time() - EXPIRE_DAYS * 24 * 3600
-        for entry in download_dir.iterdir():
+    @contextmanager
+    def _open_download_cache(self):
+        cache_path = self.plugin_data_dir / CACHE_DB_NAME
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(cache_path)) as cache, cache:
+            cache.execute("""
+                CREATE TABLE IF NOT EXISTS downloads (
+                    directory TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    filename TEXT NOT NULL,
+                    PRIMARY KEY (directory, url),
+                    UNIQUE (directory, filename)
+                )
+            """)
+            yield cache
+
+    def _find_cached_file(self, download_dir: Path, url: str) -> Path | None:
+        """清理过期文件和失效记录，命中时刷新文件修改时间。"""
+        with self._cache_lock:
+            retained = self._cleanup_old_files(download_dir)
+            directory = str(download_dir)
             try:
-                if entry.stat().st_mtime < cutoff:
+                with self._open_download_cache() as cache:
+                    records = dict(cache.execute(
+                        "SELECT url, filename FROM downloads WHERE directory = ?", (directory,)
+                    ))
+                    cache.executemany(
+                        "DELETE FROM downloads WHERE directory = ? AND url = ?",
+                        ((directory, key) for key, name in records.items() if name not in retained),
+                    )
+                    filename = records.get(url)
+                    if filename is None or filename not in retained:
+                        return None
+                    path = download_dir / filename
+                    os.utime(path, None)
+                    return path
+            except (OSError, sqlite3.Error) as e:
+                logger.warning(f"读取或续期下载缓存失败: {e}")
+                return None
+
+    def _remember_download(self, path: Path, url: str):
+        """记录成功落盘的产物，供后续请求和插件重载使用。"""
+        with self._cache_lock:
+            try:
+                with self._open_download_cache() as cache:
+                    cache.execute(
+                        "INSERT OR REPLACE INTO downloads (directory, url, filename) VALUES (?, ?, ?)",
+                        (str(path.parent), url, path.name),
+                    )
+            except (OSError, sqlite3.Error) as e:
+                logger.warning(f"写入下载缓存失败: {e}")
+
+    def _cleanup_old_files(self, download_dir: Path) -> set[str]:
+        """删除过期项，返回可以继续使用的文件名。"""
+        retained = set()
+        cutoff = time.time() - EXPIRE_DAYS * 24 * 3600
+        cache_path = self.plugin_data_dir.resolve() / CACHE_DB_NAME
+        for entry in download_dir.iterdir():
+            if entry == cache_path:
+                continue
+            try:
+                info = entry.stat()
+                if info.st_mtime < cutoff:
                     if entry.is_dir():
                         shutil.rmtree(entry, ignore_errors=True)
                     else:
                         entry.unlink(missing_ok=True)
+                elif stat.S_ISREG(info.st_mode) and info.st_size > 0 and not entry.is_symlink():
+                    retained.add(entry.name)
             except OSError:
                 continue
+        return retained
 
     def _log(self, url: str, filename: str, size: int, success: bool, note: str = ""):
         """记录下载日志到 data/plugin_data/{plugin_name}/Downloads.log。"""
