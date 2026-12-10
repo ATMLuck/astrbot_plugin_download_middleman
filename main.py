@@ -35,7 +35,7 @@ GITHUB_REPO_RE = re.compile(
 _FILENAME_BAD = re.compile(r"[^\w.\-]")
 
 
-@register(PLUGIN_NAME, "ATMLuck", "下载中间商：下载文件或克隆 GitHub 仓库并压缩发送", "1.1.1")
+@register(PLUGIN_NAME, "ATMLuck", "下载中间商：下载文件或克隆 GitHub 仓库并压缩发送", "1.1.2")
 class DownloadMiddleman(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
@@ -117,24 +117,27 @@ class DownloadMiddleman(Star):
             status = "命中缓存" if cached else "下载完成"
             note = "缓存命中，" if cached else ""
 
-            if size < self._max_send_size():
-                # 小于阈值直接通过 Onebot 发送文件
+            prefix = (self.config.get("download_url_prefix") or "").strip()
+            below_threshold = size < self._max_send_size()
+            if prefix:
+                logger.info(f"{status} {filename} ({size} B)，发送国内下载地址")
+                # 先单独回复链接，避免附件发送失败影响下载入口。
+                yield event.plain_result(f"国内下载地址：{prefix.rstrip('/')}/{filename}")
+                if not below_threshold:
+                    self._log(url, filename, size, True, f"{note}大文件，发送下载链接")
+                    return
+                note += "发送下载链接，"
+
+            if below_threshold:
                 logger.info(f"{status} {filename} ({size} B)，通过 Onebot 发送")
                 await event.send(event.plain_result(f"{status}，正在发送文件..."))
                 yield await self._file_result(event, file_path)
                 self._log(url, filename, size, True, f"{note}通过 Onebot 发送")
             else:
-                # 大于等于阈值发送国内下载地址
-                prefix = (self.config.get("download_url_prefix") or "").strip()
-                if prefix:
-                    logger.info(f"{status} {filename} ({size} B)，发送国内下载地址")
-                    yield event.plain_result(f"国内下载地址：{prefix.rstrip('/')}/{filename}")
-                    self._log(url, filename, size, True, f"{note}大文件，发送下载链接")
-                else:
-                    logger.info(f"{status} {filename} ({size} B)，未配置下载前缀，回退 Onebot 发送")
-                    yield event.plain_result("无下载地址，请联系管理员配置！文件将通过Onebot发送！")
-                    yield await self._file_result(event, file_path)
-                    self._log(url, filename, size, True, f"{note}大文件，回退 Onebot 发送")
+                logger.info(f"{status} {filename} ({size} B)，未配置下载前缀，回退 Onebot 发送")
+                yield event.plain_result("无下载地址，请联系管理员配置！文件将通过Onebot发送！")
+                yield await self._file_result(event, file_path)
+                self._log(url, filename, size, True, f"{note}大文件，回退 Onebot 发送")
         except Exception as e:
             logger.error(f"下载异常: {url} - {e}")
             self._log(url, "", 0, False, str(e))
